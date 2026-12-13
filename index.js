@@ -1,11 +1,12 @@
-// NexaCloud node: sing-box VLESS-WS behind the platform HTTPS domain.
-// Node HTTP server on PORT serves / and /sub, proxies WS upgrades to sing-box.
-// No secrets in code. UUID from env UUID, else generated and persisted in uuid.txt.
+// NexaCloud node: sing-box VLESS-WS + cloudflared quick tunnel.
+// (Platform edge does not forward WebSocket upgrades to the container,
+//  so the node is exposed through a Cloudflare quick tunnel instead.)
+// Node HTTP server on PORT serves / and /sub. No secrets in code.
+// UUID from env UUID, else generated and persisted in uuid.txt.
 const fs = require('fs');
 const path = require('path');
 const http = require('http');
 const https = require('https');
-const net = require('net');
 const crypto = require('crypto');
 const { spawn, execSync } = require('child_process');
 
@@ -18,6 +19,7 @@ fs.mkdirSync(BIN, { recursive: true });
 const arch = process.arch === 'arm64' ? 'arm64' : 'amd64';
 const SB_VER = '1.12.1';
 const SB_URL = `https://github.com/SagerNet/sing-box/releases/download/v${SB_VER}/sing-box-${SB_VER}-linux-${arch}.tar.gz`;
+const CF_URL = `https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${arch}`;
 
 function log(...a) { console.log(new Date().toISOString(), ...a); }
 
@@ -40,7 +42,7 @@ function download(url, dest) {
   });
 }
 
-async function ensureSingBox() {
+async function ensureBinaries() {
   const sb = path.join(BIN, 'sing-box');
   if (!fs.existsSync(sb)) {
     log('downloading sing-box', SB_URL);
@@ -50,7 +52,14 @@ async function ensureSingBox() {
     fs.chmodSync(sb, 0o755);
     log('sing-box ready');
   }
-  return sb;
+  const cf = path.join(BIN, 'cloudflared');
+  if (!fs.existsSync(cf)) {
+    log('downloading cloudflared', CF_URL);
+    await download(CF_URL, cf);
+    fs.chmodSync(cf, 0o755);
+    log('cloudflared ready');
+  }
+  return { sb, cf };
 }
 
 function getUUID() {
@@ -63,6 +72,13 @@ function getUUID() {
   const v = crypto.randomUUID();
   try { fs.writeFileSync(f, v); } catch (e) { log('uuid persist failed', e.message); }
   return v;
+}
+
+let subB64 = '';
+function writeSub(domain, uuid) {
+  const link = `vless://${uuid}@${domain}:443?encryption=none&security=tls&sni=${domain}&fp=chrome&type=ws&host=${domain}&path=${encodeURIComponent(WS_PATH)}#NexaCloud`;
+  subB64 = Buffer.from(link).toString('base64');
+  log('sub ready, tunnel domain:', domain);
 }
 
 function startSingBox(sb, uuid) {
@@ -86,38 +102,35 @@ function startSingBox(sb, uuid) {
   run();
 }
 
+function startTunnel(cf, uuid) {
+  const run = () => {
+    const p = spawn(cf, ['tunnel', '--url', `http://127.0.0.1:${WS_PORT}`, '--no-autoupdate'], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let domain = '';
+    const onData = (d) => {
+      const s = d.toString();
+      process.stdout.write('[cloudflared] ' + s);
+      const m = s.match(/https:\/\/([a-z0-9-]+\.trycloudflare\.com)/i);
+      if (m && m[1] !== domain) { domain = m[1]; writeSub(domain, uuid); }
+    };
+    p.stdout.on('data', onData);
+    p.stderr.on('data', onData);
+    p.on('exit', (code) => { log('cloudflared exited', code, 'restart in 5s'); setTimeout(run, 5000); });
+  };
+  run();
+}
+
 (async () => {
   const uuid = getUUID();
-  const sb = await ensureSingBox();
+  const { sb, cf } = await ensureBinaries();
   startSingBox(sb, uuid);
-
-  const server = http.createServer((req, res) => {
+  startTunnel(cf, uuid);
+  http.createServer((req, res) => {
     if (req.url === '/sub') {
-      const domain = process.env.DOMAIN || req.headers.host;
-      const link = `vless://${uuid}@${domain}:443?encryption=none&security=tls&sni=${domain}&fp=chrome&type=ws&host=${domain}&path=${encodeURIComponent(WS_PATH)}#NexaCloud`;
       res.writeHead(200, { 'Content-Type': 'text/plain' });
-      res.end(Buffer.from(link).toString('base64'));
+      res.end(subB64 || 'tunnel not ready yet, retry in a minute');
     } else {
       res.writeHead(200, { 'Content-Type': 'text/plain' });
       res.end('ok');
     }
-  });
-
-  server.on('upgrade', (req, socket, head) => {
-    const upstream = net.connect(WS_PORT, '127.0.0.1', () => {
-      let raw = `${req.method} ${req.url} HTTP/${req.httpVersion}\r\n`;
-      for (let i = 0; i < req.rawHeaders.length; i += 2) {
-        raw += `${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}\r\n`;
-      }
-      raw += '\r\n';
-      upstream.write(raw);
-      if (head && head.length) upstream.write(head);
-      socket.pipe(upstream);
-      upstream.pipe(socket);
-    });
-    upstream.on('error', () => socket.destroy());
-    socket.on('error', () => upstream.destroy());
-  });
-
-  server.listen(PORT, () => log('http server on port', PORT));
+  }).listen(PORT, () => log('http server on port', PORT));
 })().catch((e) => { log('fatal', e); process.exit(1); });
