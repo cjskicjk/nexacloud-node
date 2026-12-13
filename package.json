@@ -1,0 +1,1 @@
+{"description":"sing-box VLESS-WS behind platform HTTPS domain","engines":{"node":">=18"},"main":"index.js","name":"nexacloud-node","scripts":{"start":"node index.js"},"version":"1.0.0"}
