@@ -48,9 +48,15 @@ async function ensureBinaries() {
     log('downloading sing-box', SB_URL);
     const tgz = path.join(BIN, 'sb.tar.gz');
     await download(SB_URL, tgz);
-    execSync(`tar -xzf ${tgz} -C ${BIN} --strip-components=1`, { stdio: 'inherit' });
+    execSync(`tar --no-same-owner -xzf ${tgz} -C ${BIN} --strip-components=1`, { stdio: 'inherit' });
     fs.chmodSync(sb, 0o755);
     log('sing-box ready');
+  }
+  const ca = path.join(BIN, 'cacert.pem');
+  if (!fs.existsSync(ca)) {
+    log('downloading CA bundle');
+    await download('https://curl.se/ca/cacert.pem', ca);
+    log('CA bundle ready');
   }
   const cf = path.join(BIN, 'cloudflared');
   if (!fs.existsSync(cf)) {
@@ -59,7 +65,7 @@ async function ensureBinaries() {
     fs.chmodSync(cf, 0o755);
     log('cloudflared ready');
   }
-  return { sb, cf };
+  return { sb, cf, ca };
 }
 
 function getUUID() {
@@ -102,14 +108,15 @@ function startSingBox(sb, uuid) {
   run();
 }
 
-function startTunnel(cf, uuid) {
+function startTunnel(cf, uuid, ca) {
   const run = () => {
-    const p = spawn(cf, ['tunnel', '--url', `http://127.0.0.1:${WS_PORT}`, '--no-autoupdate'], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const p = spawn(cf, ['tunnel', '--url', `http://127.0.0.1:${WS_PORT}`, '--no-autoupdate'], { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, SSL_CERT_FILE: ca } });
     let domain = '';
     const onData = (d) => {
       const s = d.toString();
       process.stdout.write('[cloudflared] ' + s);
       const m = s.match(/https:\/\/([a-z0-9-]+\.trycloudflare\.com)/i);
+      if (m && m[1] === 'api.trycloudflare.com') return;
       if (m && m[1] !== domain) { domain = m[1]; writeSub(domain, uuid); }
     };
     p.stdout.on('data', onData);
@@ -121,9 +128,9 @@ function startTunnel(cf, uuid) {
 
 (async () => {
   const uuid = getUUID();
-  const { sb, cf } = await ensureBinaries();
+  const { sb, cf, ca } = await ensureBinaries();
   startSingBox(sb, uuid);
-  startTunnel(cf, uuid);
+  startTunnel(cf, uuid, ca);
   http.createServer((req, res) => {
     if (req.url === '/sub') {
       res.writeHead(200, { 'Content-Type': 'text/plain' });
